@@ -1,11 +1,17 @@
 # Free-tier Supabase projects pause after 7 days without activity. The
 # production project stays awake via real traffic and the Vercel cron, but
 # the dev project used by localhost (.env.local) has neither, so ping it.
+#
+# A rejected request (the old anon read of profiles -> 42501) did NOT keep
+# the project awake, so this calls keepalive_ping() (migration 071), which
+# writes a row and must return 200.
 name: Dev Supabase keepalive
 
 on:
   schedule:
-    - cron: "0 6 */3 * *" # every 3 days, 06:00 UTC
+    # Daily. GitHub cron is best-effort (runs land hours late or get
+    # skipped), so leave plenty of slack inside the 7-day window.
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -15,19 +21,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Query dev database
+      - name: Write to dev database
         env:
           SUPABASE_URL: ${{ secrets.DEV_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.DEV_SUPABASE_ANON_KEY }}
         run: |
-          # Real table read so Postgres registers activity. The anon role has
-          # no grant on profiles, so Postgres answers 42501; that still proves
-          # the query reached the database. Anything else (521, timeout) fails.
-          body=$(curl -s --max-time 30 \
-            "$SUPABASE_URL/rest/v1/profiles?select=id&limit=1" \
-            -H "apikey: $SUPABASE_ANON_KEY")
-          echo "$body"
-          case "$body" in
-            \[*|*'"42501"'*) echo "Database reached" ;;
-            *) echo "Unexpected response"; exit 1 ;;
-          esac
+          status=$(curl -s -o body.txt -w '%{http_code}' --max-time 30 \
+            --retry 4 --retry-delay 10 --retry-all-errors \
+            -X POST "$SUPABASE_URL/rest/v1/rpc/keepalive_ping" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{}') || true
+          echo "HTTP $status"
+          head -c 500 body.txt; echo
+          if [ "$status" != "200" ]; then
+            echo "::error::Keepalive failed (HTTP $status). A 521/540 means the project is already paused: restore it in the Supabase dashboard."
+            exit 1
+          fi
